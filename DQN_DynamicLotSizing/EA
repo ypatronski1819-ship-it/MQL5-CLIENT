@@ -1,0 +1,259 @@
+//+------------------------------------------------------------------+
+//| DQN_DynamicLotSizing.mq5                                         |
+//| Reinforcement Learning (DQN) for Dynamic Lot Sizing in MT5       |
+//| Direction: MA crossover                                         |
+//| Lot size: DQN agent                                              |
+//+------------------------------------------------------------------+
+#property strict
+#property version   "1.00"
+#property description "DQN-based dynamic lot sizing EA (MT5)"
+
+//====================== INPUTS =====================================
+input double   MaxLot        = 0.20;
+input double   MinLot        = 0.01;
+input double   RiskPenalty   = 0.2;
+input int      FastMA        = 20;
+input int      SlowMA        = 50;
+input double   Gamma         = 0.99;
+input double   EpsilonStart  = 1.0;
+input double   EpsilonMin    = 0.05;
+input double   EpsilonDecay  = 0.995;
+
+//====================== CONSTANTS ==================================
+#define STATE_SIZE   6
+#define ACTIONS      5
+#define MEMORY_SIZE  5000
+#define BATCH_SIZE   16
+
+double LotTable[ACTIONS] = {0.01,0.02,0.05,0.10,0.20};
+
+//====================== EXPERIENCE MEMORY ==========================
+struct Experience
+{
+   double s[STATE_SIZE];
+   int    a;
+   double r;
+   double s2[STATE_SIZE];
+   bool   done;
+};
+
+Experience Memory[MEMORY_SIZE];
+int MemSize = 0;
+
+//====================== SIMPLE NEURAL NETWORK ======================
+class DQN
+{
+public:
+   double W1[STATE_SIZE][32];
+   double W2[32][32];
+   double W3[32][ACTIONS];
+
+   void Init()
+   {
+      Randomize(W1);
+      Randomize(W2);
+      Randomize(W3);
+   }
+
+   void Randomize(double &m[][])
+   {
+      for(int i=0;i<ArrayRange(m,0);i++)
+         for(int j=0;j<ArrayRange(m,1);j++)
+            m[i][j]=(MathRand()/32767.0-0.5)*0.1;
+   }
+
+   void Predict(double &state[], double &out[])
+   {
+      double h1[32],h2[32];
+
+      for(int i=0;i<32;i++)
+      {
+         h1[i]=0;
+         for(int j=0;j<STATE_SIZE;j++)
+            h1[i]+=state[j]*W1[j][i];
+         h1[i]=MathMax(0,h1[i]);
+      }
+
+      for(int i=0;i<32;i++)
+      {
+         h2[i]=0;
+         for(int j=0;j<32;j++)
+            h2[i]+=h1[j]*W2[j][i];
+         h2[i]=MathMax(0,h2[i]);
+      }
+
+      for(int i=0;i<ACTIONS;i++)
+      {
+         out[i]=0;
+         for(int j=0;j<32;j++)
+            out[i]+=h2[j]*W3[j][i];
+      }
+   }
+
+   void Train(double &state[], double &target[])
+   {
+      double pred[ACTIONS];
+      Predict(state,pred);
+
+      for(int i=0;i<ACTIONS;i++)
+      {
+         double err = target[i]-pred[i];
+         for(int j=0;j<32;j++)
+            W3[j][i]+=0.001*err;
+      }
+   }
+
+   void CopyFrom(DQN &src)
+   {
+      ArrayCopy(W1,src.W1);
+      ArrayCopy(W2,src.W2);
+      ArrayCopy(W3,src.W3);
+   }
+};
+
+//====================== GLOBALS ====================================
+DQN Net, TargetNet;
+double Epsilon;
+double LastState[STATE_SIZE];
+int    LastAction=-1;
+double LastEquity;
+
+//====================== STATE ======================================
+void GetState(double &s[])
+{
+   s[0]=(AccountInfoDouble(ACCOUNT_EQUITY)-LastEquity)/LastEquity;
+   s[1]=(AccountInfoDouble(ACCOUNT_BALANCE)-AccountInfoDouble(ACCOUNT_EQUITY))
+         /AccountInfoDouble(ACCOUNT_BALANCE);
+
+   s[2]=iATR(_Symbol,_Period,14,0)/_Point;
+   s[3]=0;
+   s[4]=0;
+   s[5]=0;
+}
+
+//====================== ACTION =====================================
+int SelectAction(double &state[])
+{
+   if((MathRand()/32767.0)<Epsilon)
+      return MathRand()%ACTIONS;
+
+   double q[ACTIONS];
+   Net.Predict(state,q);
+
+   int best=0;
+   for(int i=1;i<ACTIONS;i++)
+      if(q[i]>q[best]) best=i;
+
+   return best;
+}
+
+//====================== TRAINING ===================================
+void Train()
+{
+   if(MemSize<BATCH_SIZE) return;
+
+   for(int i=0;i<BATCH_SIZE;i++)
+   {
+      int k=MathRand()%MemSize;
+      Experience &e=Memory[k];
+
+      double q[ACTIONS],q2[ACTIONS];
+      Net.Predict(e.s,q);
+      TargetNet.Predict(e.s2,q2);
+
+      double maxq=q2[0];
+      for(int j=1;j<ACTIONS;j++)
+         maxq=MathMax(maxq,q2[j]);
+
+      q[e.a]=e.r + (e.done?0:Gamma*maxq);
+      Net.Train(e.s,q);
+   }
+
+   if(Epsilon>EpsilonMin)
+      Epsilon*=EpsilonDecay;
+}
+
+//====================== TRADING ====================================
+void Trade()
+{
+   double fast=iMA(_Symbol,_Period,FastMA,0,MODE_EMA,PRICE_CLOSE,0);
+   double slow=iMA(_Symbol,_Period,SlowMA,0,MODE_EMA,PRICE_CLOSE,0);
+
+   int dir=0;
+   if(fast>slow) dir=ORDER_TYPE_BUY;
+   if(fast<slow) dir=ORDER_TYPE_SELL;
+   if(dir==0) return;
+
+   double state[STATE_SIZE];
+   GetState(state);
+
+   int action=SelectAction(state);
+   double lot=LotTable[action];
+
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+
+   req.action=TRADE_ACTION_DEAL;
+   req.symbol=_Symbol;
+   req.volume=lot;
+   req.type=dir;
+   req.price=(dir==ORDER_TYPE_BUY)?
+      SymbolInfoDouble(_Symbol,SYMBOL_ASK):
+      SymbolInfoDouble(_Symbol,SYMBOL_BID);
+
+   if(OrderSend(req,res))
+   {
+      ArrayCopy(LastState,state);
+      LastAction=action;
+   }
+}
+
+//====================== EVENTS =====================================
+int OnInit()
+{
+   MathSrand(GetTickCount());
+   Net.Init();
+   TargetNet.Init();
+   Epsilon=EpsilonStart;
+   LastEquity=AccountInfoDouble(ACCOUNT_EQUITY);
+   return(INIT_SUCCEEDED);
+}
+
+void OnTick()
+{
+   static datetime lastbar=0;
+   datetime t=iTime(_Symbol,_Period,0);
+   if(t==lastbar) return;
+   lastbar=t;
+
+   Trade();
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &req,
+                        const MqlTradeResult &res)
+{
+   if(trans.type!=TRADE_TRANSACTION_DEAL_ADD) return;
+
+   double reward=(AccountInfoDouble(ACCOUNT_EQUITY)-LastEquity)/LastEquity;
+   reward-=RiskPenalty*(LotTable[LastAction]/MaxLot);
+
+   double next[STATE_SIZE];
+   GetState(next);
+
+   Experience &e=Memory[MemSize%MEMORY_SIZE];
+   ArrayCopy(e.s,LastState);
+   ArrayCopy(e.s2,next);
+   e.a=LastAction;
+   e.r=reward;
+   e.done=false;
+
+   MemSize++;
+   LastEquity=AccountInfoDouble(ACCOUNT_EQUITY);
+
+   Train();
+
+   if(MemSize%500==0)
+      TargetNet.CopyFrom(Net);
+}
